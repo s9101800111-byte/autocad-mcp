@@ -1,15 +1,8 @@
-"""File-based IPC backend for AutoCAD LT.
+"""AutoCAD LT File IPC v2: request-specific trigger and atomic claim/cancel.
 
-Protocol:
-1. Python writes JSON command to C:/temp/autocad_mcp_cmd_{request_id}.json
-2. Python types the fixed string "(c:mcp-dispatch)" + Enter
-3. LISP reads cmd, dispatches via command map, writes result to
-   C:/temp/autocad_mcp_result_{request_id}.json
-4. Python polls for result file (100ms intervals, IPC_TIMEOUT seconds)
-
-The dispatcher is loaded per drawing. If a command file is never picked up
-(new drawing tab, dispatcher never loaded), the backend loads
-mcp_dispatch.lsp into the active drawing and retries once.
+A new document loads the dispatcher before the first request, not after a failed
+pickup. Requests are never automatically replayed. Claimed timeouts retain intent;
+unclaimed timeouts retain a verifiable cancellation envelope for acknowledgement.
 """
 
 from __future__ import annotations
@@ -26,7 +19,15 @@ import structlog
 
 from autocad_mcp.backends.base import AutoCADBackend, BackendCapabilities, CommandResult
 from autocad_mcp.desktop import ipc_lease, inspect_pending
-from autocad_mcp.config import AUTOLOAD_DISPATCHER, IPC_DIR, IPC_LONG_TIMEOUT, IPC_TIMEOUT, LISP_DIR
+from autocad_mcp.config import (
+    AUTOLOAD_DISPATCHER, IPC_DIR, IPC_LONG_TIMEOUT, IPC_TIMEOUT, IPC_TRANSPORT, LISP_DIR,
+)
+from autocad_mcp.ipc_protocol import (
+    PROTOCOL, cancel_unclaimed, cancellation_proof, paths, publish, publish_request,
+    read_request,
+)
+from autocad_mcp.native_input import post_expression
+from autocad_mcp.build import LOADED, require_unchanged, qualification
 
 log = structlog.get_logger()
 
@@ -52,16 +53,6 @@ def _redecode_cjk(obj, encoding: str = "big5"):
     if isinstance(obj, list):
         return [_redecode_cjk(i, encoding) for i in obj]
     return obj
-
-
-def _withdraw(cmd_file: Path) -> bool:
-    """Delete an unclaimed command file. True only if it was still there to delete,
-    i.e. the dispatcher never read it. Gone or locked (being read) → False."""
-    try:
-        cmd_file.unlink()
-        return True
-    except OSError:
-        return False
 
 
 def _newlines(text: str) -> str:
@@ -92,32 +83,38 @@ POLL_INTERVAL = 0.1  # seconds
 TIMEOUT = IPC_TIMEOUT  # seconds (configurable via AUTOCAD_MCP_IPC_TIMEOUT)
 LONG_TIMEOUT = IPC_LONG_TIMEOUT  # execute_lisp / plot (AUTOCAD_MCP_IPC_LONG_TIMEOUT)
 PICKUP_TIMEOUT = 3.0  # seconds for the dispatcher to claim a command file
-PING_ATTEMPTS = 3
-STALE_THRESHOLD = 60.0  # clean up files older than this
-
-NOT_RESPONDING_HINT = (
-    "AutoCAD did not pick up the command. Likely causes:\n"
-    "  - a dialog box is open in AutoCAD (close it);\n"
-    "  - the active drawing tab does not have mcp_dispatch.lsp loaded "
-    "(it loads per drawing; add it to APPLOAD > Startup Suite to load in every drawing);\n"
-    "  - AutoCAD is busy (regenerating, plotting) or minimized to the tray."
-)
+WITHDRAW_SETTLE = 0.05  # seconds for a racing native claim to land before re-checking
 
 
-def find_autocad_windows() -> list[tuple[int, str]]:
-    """All AutoCAD drawing windows as (hwnd, title), front-most first."""
+# Window the legacy backend settled on (window hint or ping); recovery tools
+# observe this one instead of refusing when several AutoCAD instances are open.
+_selected_hwnd: int | None = None
+
+
+def find_autocad_windows(pid: int | None = None) -> list[tuple[int, str]]:
+    """AutoCAD drawing frames as (hwnd, title), front-most first.
+
+    pid (or AUTOCAD_MCP_PID) pins one process.
+    """
     if sys.platform != "win32":
         return []
     try:
         import win32gui
+        import win32process
 
         windows: list[tuple[int, str]] = []
+        pin = str(pid) if pid is not None else os.environ.get('AUTOCAD_MCP_PID')
+        if pin and (not pin.isdecimal() or int(pin) <= 0):
+            raise RuntimeError('INVALID_AUTOCAD_PID')
 
         def callback(hwnd, result):
             if win32gui.IsWindowVisible(hwnd):
                 title = win32gui.GetWindowText(hwnd)
                 text = title.lower()
-                if "autocad" in text and ("drawing" in text or ".dwg" in text):
+                if ("autocad" in text and ("drawing" in text or ".dwg" in text)
+                        # LT's frame is AfxMDIFrame*; full AutoCAD's is Afx:<hex>...
+                        and win32gui.GetClassName(hwnd).startswith('Afx')
+                        and (not pin or win32process.GetWindowThreadProcessId(hwnd)[1] == int(pin))):
                     result.append((hwnd, title))
             return True
 
@@ -127,24 +124,56 @@ def find_autocad_windows() -> list[tuple[int, str]]:
         return []
 
 
-def find_autocad_window() -> int | None:
-    """Find the AutoCAD LT window handle by checking window titles."""
-    windows = find_autocad_windows()
+def find_autocad_window(pid: int | None = None) -> int | None:
+    """The single AutoCAD window to act on, or None. Refuses to guess among several."""
+    windows = find_autocad_windows(pid)
+    if pid is None and _selected_hwnd in (h for h, _ in windows):
+        return _selected_hwnd
+    if len(windows) > 1:
+        raise RuntimeError(
+            'AMBIGUOUS_AUTOCAD_PROCESSES; run system init with data.window '
+            '(title substring) or set AUTOCAD_MCP_PID'
+        )
     return windows[0][0] if windows else None
 
 
 class FileIPCBackend(AutoCADBackend):
     """File-based IPC with AutoCAD LT via mcp_dispatch.lsp."""
 
-    def __init__(self, window: str | None = None):
+    def __init__(
+        self,
+        window: str | None = None,
+        *,
+        worker_session: str | None = None,
+        transport: str | None = None,
+    ):
+        # Default transport: the resident worker when bound to a session, else
+        # AUTOCAD_MCP_TRANSPORT (legacy keyboard trigger unless set to worker).
+        if transport is None:
+            transport = 'worker' if worker_session else IPC_TRANSPORT
+        if transport not in ('worker', 'legacy') or (worker_session and transport != 'worker'):
+            raise ValueError('INVALID_IPC_TRANSPORT')
         # Title substring choosing among several AutoCAD instances; falls back
         # to AUTOCAD_MCP_WINDOW, then to whichever window answers the ping.
         self._window = window or os.environ.get("AUTOCAD_MCP_WINDOW") or None
         self._hwnd: int | None = None
-        self._command_hwnd: int | None = None
         self._ipc_dir = Path(IPC_DIR)
         self._screenshot_provider = None
         self._lock = asyncio.Lock()  # Single in-flight command
+        self._worker_session = worker_session
+        self._worker_state = None
+        self._transport = transport
+
+    async def _worker_ready(self):
+        from autocad_mcp.worker import discover, wait_ready
+        require_unchanged()
+        if not self._worker_session:
+            self._worker_session = discover(self._ipc_dir)
+        self._worker_state = await wait_ready(self._ipc_dir, self._worker_session)
+        if self._worker_state.get('build') != LOADED['sha256']:
+            raise RuntimeError('NATIVE_WORKER_BUILD_MISMATCH')
+        if self._worker_state.get('writestat') != 1:
+            raise RuntimeError('WORKER_DRAWING_READ_ONLY')
 
     @property
     def name(self) -> str:
@@ -170,7 +199,7 @@ class FileIPCBackend(AutoCADBackend):
 
         With several AutoCAD instances open, only windows whose title
         contains the window hint are considered; each is pinged front to
-        back and the first with the dispatcher loaded wins.
+        back and the first that answers wins.
         """
         windows = find_autocad_windows()
         if not windows:
@@ -184,6 +213,11 @@ class FileIPCBackend(AutoCADBackend):
                     error=f"No AutoCAD window title contains {self._window!r}. Open: {[t for _, t in windows]}",
                 )
             windows = matching
+        if self._transport == 'worker' and len(windows) > 1:
+            return CommandResult(
+                ok=False,
+                error='AMBIGUOUS_AUTOCAD_PROCESSES; run system init with data.window or set AUTOCAD_MCP_PID',
+            )
 
         # Ensure IPC directory exists
         self._ipc_dir.mkdir(parents=True, exist_ok=True)
@@ -191,25 +225,13 @@ class FileIPCBackend(AutoCADBackend):
         # Clean up stale IPC files
         self._cleanup_stale_files()
 
+        # One fresh probe per candidate window, never a retry. Move on to the
+        # next window only when the probe provably never ran (no pending left).
+        result = CommandResult(ok=False, error="not attempted")
         for hwnd, _title in windows:
             self._hwnd = hwnd
-            # Find command-line child edit control for focus-free dispatch
-            self._command_hwnd = self._find_command_line_hwnd()
-            log.info("command_line_hwnd", hwnd=self._command_hwnd)
-
-            # Ping the dispatcher to verify it's loaded. A single miss is common
-            # (AutoCAD busy for a moment), so retry before giving up; _dispatch
-            # itself loads the dispatcher when the command file is never claimed.
-            result = CommandResult(ok=False, error="not attempted")
-            for attempt in range(PING_ATTEMPTS):
-                result = await self._dispatch("ping", {}, timeout=5.0)
-                if result.ok:
-                    break
-                if result.error in ("IPC_UNCERTAIN_RECONCILE_REQUIRED", "DESKTOP_BUSY_OTHER_CLIENT"):
-                    return result
-                log.info("ping_retry", attempt=attempt + 1, error=result.error)
-                await asyncio.sleep(0.5)
-            if result.ok:
+            result = await self._dispatch("ping", {}, timeout=5.0)
+            if result.ok or inspect_pending(self._ipc_dir)["pending"]:
                 break
 
         # Set up screenshot provider
@@ -221,14 +243,10 @@ class FileIPCBackend(AutoCADBackend):
             pass
 
         if not result.ok:
-            return CommandResult(
-                ok=False,
-                error=(
-                    "AutoCAD LT window found, but mcp_dispatch.lsp is not answering.\n"
-                    f"{NOT_RESPONDING_HINT}\n"
-                    f'To load it by hand, type in the AutoCAD command line:\n  (load "{self._lisp_path}")'
-                ),
-            )
+            return result
+
+        global _selected_hwnd
+        _selected_hwnd = self._hwnd
 
         payload = {"backend": "file_ipc", "hwnd": self._hwnd}
         if isinstance(result.payload, dict):
@@ -245,181 +263,215 @@ class FileIPCBackend(AutoCADBackend):
             "hwnd": self._hwnd,
             "window": dict(find_autocad_windows()).get(self._hwnd),
             "ipc_dir": str(self._ipc_dir),
+            "ipc_protocol": PROTOCOL,
+            "automatic_replay": False,
+            "input_transport": "native_queue_worker" if self._transport == 'worker' else "legacy_postmessage",
+            "worker_session": self._worker_session,
+            "loaded_build": LOADED['sha256'],
+            "native_qualification": qualification(),
             "capabilities": {k: v for k, v in self.capabilities.__dict__.items()},
         }
+        if self._worker_session:
+            from autocad_mcp.worker import observe
+            info['worker'] = observe(self._ipc_dir, self._worker_session)
         return CommandResult(ok=True, payload=info)
 
     # --- IPC dispatch ---
 
-    async def _dispatch(self, command: str, params: dict, timeout: float | None = None) -> CommandResult:
-        """Send a command via file IPC and wait for result.
-
-        If the command file is not claimed (dispatcher missing in the active
-        drawing), mcp_dispatch.lsp is loaded there and asked to run that same
-        command file, so nothing is ever sent twice.
-        """
+    async def _dispatch(
+        self, command: str, params: dict, timeout: float | None = None
+    ) -> CommandResult:
+        """Serialize clients and refuse unresolved work. No automatic retry."""
         async with self._lock:
             try:
                 with ipc_lease(self._ipc_dir):
+                    if (self._ipc_dir / 'pcad-handoff.json').exists():
+                        return CommandResult(ok=False, error='IPC_HANDOFF_RECONCILE_REQUIRED')
                     pending = inspect_pending(self._ipc_dir)
-                    if pending['pending']:
-                        return CommandResult(ok=False, error="IPC_UNCERTAIN_RECONCILE_REQUIRED", payload=pending)
-                    result, claimed = await self._dispatch_unlocked(command, params, timeout)
-                    if not result.ok and not claimed:
-                        result = CommandResult(ok=False, error=f"{result.error}\n{NOT_RESPONDING_HINT}")
+                    if pending["pending"]:
+                        return CommandResult(
+                            ok=False, error="IPC_UNCERTAIN_RECONCILE_REQUIRED", payload=pending
+                        )
+                    if self._transport == 'worker':
+                        await self._worker_ready()
+                    result, _ = await self._dispatch_unlocked(command, params, timeout)
                     return result
             except RuntimeError as exc:
+                return CommandResult(ok=False, error=str(exc))
+
+    async def worker_transition(self, mode, path=None, *, file_format=None, expected_drawing=None):
+        if mode == 'open':
+            return CommandResult(ok=False, error='WORKER_OPEN_NOT_QUALIFIED; stop and bootstrap explicitly in the intended document')
+        if self._transport != 'worker':
+            return CommandResult(ok=False, error='NATIVE_WORKER_REQUIRED')
+        from autocad_mcp.worker import normalize_drawing
+        from autocad_mcp.worker_transition import transition_locked
+        async with self._lock:
+            try:
+                with ipc_lease(self._ipc_dir):
+                    if inspect_pending(self._ipc_dir)['pending']:
+                        return CommandResult(ok=False, error='IPC_UNCERTAIN_RECONCILE_REQUIRED')
+                    if (self._ipc_dir/'pcad-handoff.json').exists():
+                        return CommandResult(ok=False, error='IPC_HANDOFF_RECONCILE_REQUIRED')
+                    await self._worker_ready()
+                    current = normalize_drawing(self._worker_state['drawing'])
+                    if expected_drawing and normalize_drawing(expected_drawing) != current:
+                        return CommandResult(ok=False, error='WORKER_TRANSITION_SOURCE_MISMATCH')
+                    if mode == 'save':
+                        path = path or current
+                        if file_format is None:
+                            with Path(current).open('rb') as stream:
+                                version = stream.read(6)
+                            file_format = {b'AC1024':48, b'AC1027':60, b'AC1032':64}.get(version)
+                            if file_format is None:
+                                return CommandResult(ok=False, error='DWG_FORMAT_NOT_QUALIFIED')
+                    else:
+                        file_format = 64 if file_format is None else file_format
+                    return await transition_locked(self, mode, path, file_format=file_format)
+            except (RuntimeError, ValueError, OSError) as exc:
                 return CommandResult(ok=False, error=str(exc))
 
     async def _dispatch_unlocked(
         self, command: str, params: dict, timeout: float | None = None
     ) -> tuple[CommandResult, bool]:
-        """Core IPC logic (must be called under _lock).
-
-        Returns (result, claimed): claimed is False when the dispatcher never
-        picked up the command file, i.e. the command certainly did not run.
-        """
         request_id = uuid.uuid4().hex[:12]
-        cmd_file = self._ipc_dir / f"autocad_mcp_cmd_{request_id}.json"
-        result_file = self._ipc_dir / f"autocad_mcp_result_{request_id}.json"
-        tmp_file = cmd_file.with_suffix(".tmp")
-
+        files = paths(self._ipc_dir, request_id)
+        pending_file = self._ipc_dir / "pcad-pending.json"
+        payload = {
+            "protocol": PROTOCOL,
+            "request_id": request_id,
+            "command": command,
+            "params": {k: v for k, v in params.items() if v is not None},
+            "ts": time.time(),
+        }
+        if self._worker_session:
+            from autocad_mcp.worker import normalize_drawing
+            payload.update(worker_session=self._worker_session,
+                           expected_drawing=normalize_drawing(self._worker_state['drawing']))
+        # Pending and ready carry identical bytes (the worker compares them), in
+        # the codepage AutoLISP reads, so CJK names reach AutoCAD as real text.
+        payload = publish_request(pending_file, payload)
+        publish_request(files["ready"], payload)
+        archive = self._ipc_dir / "pcad-receipts"
+        archive.mkdir(exist_ok=True)
         completed = False
-        claimed = False
-        cmd_written = False
-        pending_file = self._ipc_dir / 'pcad-pending.json'
+        # A proven cancellation means the request never ran; its pending marker
+        # goes too, or e.g. a ping to a busy AutoCAD blocks every later dispatch.
+        # Not after partial keyboard input: that leaves text in the command line.
+        withdrawn = False
+        delivery = None
         try:
-            # Strip None values — the simple LISP JSON parser can't handle null
-            clean_params = {k: v for k, v in params.items() if v is not None}
-            # Atomic write: write to .tmp, then rename
-            payload = {
-                "request_id": request_id,
-                "command": command,
-                "params": clean_params,
-                "ts": time.time(),
-            }
-            # Write with system ANSI codepage (mbcs on Windows = cp950 in zh-TW)
-            # so AutoCAD LISP can read CJK strings directly. ensure_ascii=False
-            # keeps CJK as raw chars instead of \uXXXX escapes which LISP can't decode.
-            req_encoding = "mbcs" if sys.platform == "win32" else "utf-8"
-            tmp_file.write_text(
-                json.dumps(payload, ensure_ascii=False),
-                encoding=req_encoding,
-                errors="replace",
+            try:
+                delivery = self._type_dispatch_trigger(request_id)
+            except Exception as exc:
+                cancelled = cancel_unclaimed(self._ipc_dir, request_id)
+                withdrawn = (cancelled and "IPC_INPUT_DELIVERY_FAILED" not in str(exc)
+                             and await self._withdrawable(payload))
+                receipt = {
+                    "request_id": request_id,
+                    "protocol": PROTOCOL,
+                    "state": "cancelled" if cancelled else "uncertain",
+                    "error": str(exc),
+                }
+                publish(archive / f"{request_id}.transport.json", receipt)
+                return CommandResult(ok=False, error=str(exc), payload=receipt), not cancelled
+            publish(
+                archive / f"{request_id}.delivery.json",
+                {"request_id": request_id, "delivery": delivery},
             )
-            pending_temp = pending_file.with_suffix('.tmp')
-            pending_temp.write_text(json.dumps(payload), encoding="utf-8")
-            pending_temp.replace(pending_file)
-            tmp_file.rename(cmd_file)
-            cmd_written = True
-            # Type the fixed dispatch trigger. Never cancel another in-flight operation.
-            self._type_dispatch_trigger()
-
-            # Poll for result. The dispatcher deletes the command file as soon as
-            # it reads it; if the file is still there after PICKUP_TIMEOUT, the
-            # dispatcher is not listening and waiting longer is pointless.
-            start = time.time()
-            deadline = start + (timeout or TIMEOUT)
-            autoloaded = not AUTOLOAD_DISPATCHER
-            while time.time() < deadline:
-                if not claimed and (not cmd_file.exists() or result_file.exists()):
-                    claimed = True
-                if not claimed and time.time() - start > PICKUP_TIMEOUT and not autoloaded:
-                    # Load the dispatcher and run this very command file in one go
-                    # (no ESC in between, which would abort the load).
-                    log.info("dispatcher_autoload", command=command)
-                    self._post_text(f'(progn (load "{self._lisp_path}") (c:mcp-dispatch))')
-                    autoloaded = True
-                    start = time.time()
-                    deadline = start + (timeout or TIMEOUT)
-                    continue
-                if not claimed and time.time() - start > PICKUP_TIMEOUT:
-                    return CommandResult(
-                        ok=False, error=f"Command not picked up by AutoCAD (request_id={request_id})"
-                    ), False
-                if result_file.exists():
+            start = time.monotonic()
+            deadline = start + (TIMEOUT if timeout is None else timeout)
+            while True:
+                if files["result"].exists():
                     try:
-                        # AutoCAD LISP writes files in Windows-1252 encoding;
-                        # try UTF-8 first (covers ASCII), fall back to cp1252
-                        data = _parse_result(result_file.read_bytes())
-                        data = _redecode_cjk(data)
-                        # Verify request_id matches
+                        data = _redecode_cjk(_parse_result(files["result"].read_bytes()))
                         if data.get("request_id") == request_id:
+                            # A v2 result alone is not enough: require its original claim.
+                            if (
+                                not files["claimed"].exists()
+                                or read_request(files["claimed"]) != payload
+                            ):
+                                return CommandResult(
+                                    ok=False,
+                                    error="IPC_CLAIM_PROOF_MISSING",
+                                    payload={"request_id": request_id},
+                                ), True
+                            publish(archive / f"{request_id}.json", data)
                             completed = True
-                            archive = self._ipc_dir / 'pcad-receipts'
-                            archive.mkdir(exist_ok=True)
-                            (archive / f'{request_id}.json').write_text(json.dumps(data), encoding="utf-8")
                             return CommandResult(
                                 ok=data.get("ok", False),
                                 payload=data.get("payload"),
                                 error=data.get("error"),
+                                receipt={'request_id':request_id, 'protocol':PROTOCOL,
+                                         'archive':str(archive/f'{request_id}.json'),
+                                         'delivery':delivery},
                             ), True
-                    except (json.JSONDecodeError, OSError):
-                        pass  # File may be partially written, retry
+                    except (ValueError, OSError):
+                        pass
+                elapsed = time.monotonic() - start
+                claimed = files["claimed"].exists()
+                if time.monotonic() >= deadline or (not claimed and elapsed >= PICKUP_TIMEOUT):
+                    # Rename competes with the dispatcher's rename-before-read. Never
+                    # delete READY: a disappearance without proof is still uncertain.
+                    cancelled = cancel_unclaimed(self._ipc_dir, request_id)
+                    withdrawn = cancelled and await self._withdrawable(payload)
+                    receipt = {
+                        "request_id": request_id,
+                        "protocol": PROTOCOL,
+                        "state": "cancelled" if cancelled else "uncertain",
+                        "claimed": files["claimed"].exists(),
+                        "delivery": delivery,
+                    }
+                    publish(archive / f"{request_id}.transport.json", receipt)
+                    if withdrawn:
+                        error = ("IPC_NOT_PICKED_UP_CANCELLED; the command did not run. AutoCAD "
+                                 "may have a dialog open or be busy")
+                    elif cancelled:
+                        error = "IPC_NOT_PICKED_UP_CANCELLED; inspect desktop and acknowledge; do not retry"
+                    else:
+                        error = "IPC_TIMEOUT_RECONCILE_REQUIRED; command may still be running"
+
+                    return CommandResult(ok=False, error=error, payload=receipt), not cancelled
                 await asyncio.sleep(POLL_INTERVAL)
-
-            return CommandResult(
-                ok=False,
-                error=f"Timeout waiting for result after {timeout or TIMEOUT:.0f}s (request_id={request_id}); "
-                "the command may still be running in AutoCAD",
-            ), claimed
-
         finally:
-            # Uncertain dispatches retain intent, code and late completion evidence.
-            # Remove an unclaimed command so a later dispatcher cannot execute it.
-            # Taking the command file back proves it never ran, so its pending
-            # entry goes too; otherwise a ping sent while AutoCAD was closed
-            # would block every later dispatch until reconciled by hand.
-            never_ran = not completed and not claimed and (
-                not cmd_written or _withdraw(cmd_file)
-            )
-            if completed or never_ran:
+            if completed or withdrawn:
                 pending_file.unlink(missing_ok=True)
-            for f in ((cmd_file, result_file, tmp_file) if completed else (cmd_file, tmp_file)):
-                try:
-                    f.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            # Keep ready/claim/cancellation/result evidence even on process cancellation.
+            # An unresolved pending marker fences every other client until reconciled.
 
-    def _find_command_line_hwnd(self) -> int | None:
-        """Find AutoCAD's MDIClient child window for command routing."""
-        if sys.platform != "win32" or not self._hwnd:
-            return None
-        try:
-            import win32gui
+    async def _withdrawable(self, payload: dict) -> bool:
+        """May a cancelled request drop its pending marker? Legacy transport only.
 
-            mdi_client: list[int] = []
+        A silent worker has died, so worker mode keeps the fence for inspection.
+        Windows can report success for two concurrent renames of one source (each
+        moves the file through an already-open handle), so the cancellation proof
+        is re-checked after any racing native claim has landed.
+        """
+        if self._transport != 'legacy':
+            return False
+        await asyncio.sleep(WITHDRAW_SETTLE)
+        return cancellation_proof(self._ipc_dir, payload)
 
-            def cb(child_hwnd, _):
-                if win32gui.GetClassName(child_hwnd) == "MDIClient":
-                    mdi_client.append(child_hwnd)
-                    return False  # stop enumeration
-                return True
-
-            win32gui.EnumChildWindows(self._hwnd, cb, None)
-            return mdi_client[0] if mdi_client else None
-        except Exception:
-            return None
-
-    def _type_dispatch_trigger(self):
-        """Dispatch without ESC: a busy command line must be inspected, never cancelled implicitly."""
-        self._post_text("(c:mcp-dispatch)")
+    def _type_dispatch_trigger(self, request_id: str):
+        """Bootstrap per document, then invoke only this request. No second trigger."""
+        if self._transport == 'worker':
+            if not self._worker_session:
+                raise RuntimeError('WORKER_NOT_BOUND')
+            # Publication is the trigger. Native claim/cancel remains authoritative.
+            # No window message, focus change, keyboard fallback or auto-restart.
+            return {"mode": "native_queue_worker", "session": self._worker_session}
+        # A distinct filename namespace prevents legacy wildcard dispatchers from
+        # consuming v2 requests, including delayed triggers from an old client.
+        path = self._lisp_path.replace('"', '\\"')
+        expression = f'(mcp-dispatch-v2 "{request_id}")'
+        if AUTOLOAD_DISPATCHER:
+            expression = (
+                f'(progn (if (not (equal *mcp-ipc-protocol* 2)) (load "{path}")) {expression})'
+            )
+        return self._post_text(expression)
 
     def _post_text(self, text: str):
-        """Type TEXT + Enter into AutoCAD's command line via WM_CHAR (no focus steal)."""
-        try:
-            import ctypes
-
-            WM_CHAR = 0x0102
-            target = self._command_hwnd or self._hwnd
-            post = ctypes.windll.user32.PostMessageW
-            for ch in text:
-                post(target, WM_CHAR, ord(ch), 0)
-            # Enter = carriage return
-            post(target, WM_CHAR, 0x0D, 0)
-            time.sleep(0.05)
-        except Exception as e:
-            log.error("post_text_failed", error=str(e))
+        return post_expression(self._hwnd, text)
 
     def _cleanup_stale_files(self):
         """Retain IPC evidence; elapsed age never proves a native command completed."""
@@ -431,9 +483,16 @@ class FileIPCBackend(AutoCADBackend):
         return await self._dispatch("drawing-info", {})
 
     async def drawing_save(self, path: str | None = None) -> CommandResult:
+        if self._transport == 'worker':
+            if path is None:
+                from autocad_mcp.native_save import save_current
+                return await save_current(self)
+            return await self.worker_transition('save', path)
         return await self._dispatch("drawing-save", {"path": path})
 
     async def drawing_save_as_dxf(self, path: str) -> CommandResult:
+        if self._transport == 'worker':
+            return CommandResult(ok=False, error='WORKER_DXF_TRANSITION_NOT_QUALIFIED')
         return await self._dispatch("drawing-save-as-dxf", {"path": path})
 
     async def drawing_create(self, name: str | None = None) -> CommandResult:
@@ -455,6 +514,8 @@ class FileIPCBackend(AutoCADBackend):
         return await self._dispatch("drawing-get-variables", {"names_str": names_str})
 
     async def drawing_open(self, path: str) -> CommandResult:
+        if self._transport == 'worker':
+            return await self.worker_transition('open', path)
         return await self._dispatch("drawing-open", {"path": path})
 
     async def drawing_get_units_and_base(self) -> CommandResult:
@@ -496,6 +557,12 @@ class FileIPCBackend(AutoCADBackend):
 
         File persists for session; cleaned up by _cleanup_stale_files().
         """
+        from autocad_mcp.lisp_preflight import LispPreflightError, validate
+
+        try:
+            validate(code)
+        except LispPreflightError as exc:
+            return CommandResult(ok=False, error=str(exc), payload={"dispatched": False})
         request_id = uuid.uuid4().hex[:12]
         code_file = self._ipc_dir / f"autocad_mcp_lisp_{request_id}.lsp"
         code_file.write_text(code, encoding="utf-8")

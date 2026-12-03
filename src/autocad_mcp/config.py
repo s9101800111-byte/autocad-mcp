@@ -26,6 +26,11 @@ IPC_LONG_TIMEOUT = max(IPC_TIMEOUT, min(600.0, float(os.environ.get("AUTOCAD_MCP
 # (it is per-document: switching drawing tabs leaves the new one without it)
 AUTOLOAD_DISPATCHER = os.environ.get("AUTOCAD_MCP_AUTOLOAD", "1").lower() not in ("0", "false", "no")
 
+# How requests reach AutoCAD: "legacy" types a per-request trigger into the
+# window (AutoCAD stays usable); "worker" needs a resident worker started with
+# system worker prepare + _.SCRIPT and owns the command line while it runs.
+IPC_TRANSPORT = os.environ.get("AUTOCAD_MCP_TRANSPORT", "legacy").strip().lower()
+
 # Screenshot
 ONLY_TEXT_FEEDBACK = os.environ.get("AUTOCAD_MCP_ONLY_TEXT", "").lower() in ("1", "true", "yes")
 
@@ -84,9 +89,11 @@ def detect_backend() -> str:
     if backend_env in ("auto", "file_ipc"):
         if WIN32_AVAILABLE:
             try:
-                from autocad_mcp.backends.file_ipc import find_autocad_window
+                from autocad_mcp.backends.file_ipc import find_autocad_windows
 
-                hwnd = find_autocad_window()
+                # Any window will do here; init picks among several.
+                windows = find_autocad_windows()
+                hwnd = windows[0][0] if windows else None
                 if hwnd:
                     log.info("autocad_window_found", hwnd=hwnd)
                     return "file_ipc"
