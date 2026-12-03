@@ -2532,11 +2532,21 @@
       (if text-val (setq result text-val))))
   result)
 
-(defun mcp-cmd-drawing-wblock-by-regions (params /
+(defun mcp-cmd-drawing-wblock-by-regions (params / old-filedia r)
+  ;; Esc or an error mid-run would otherwise leave FILEDIA at 0, silently
+  ;; turning off every file dialog for the user afterwards.
+  (setq old-filedia (getvar "FILEDIA"))
+  (setq r (vl-catch-all-apply 'mcp-wblock-by-regions-core (list params)))
+  (setvar "FILEDIA" old-filedia)
+  (if (vl-catch-all-error-p r)
+    (cons nil (strcat "WBLOCK interrupted: " (vl-catch-all-error-message r)))
+    r))
+
+(defun mcp-wblock-by-regions-core (params /
        boundary-layer output-dir name-template index-start-num index-pad-num text-layer
        index-start-i index-pad-i
        ss-boundary i n ent edata vertices ss-region filter
-       region-text region-name region-name-clean out-path
+       region-text region-name region-name-clean out-path used-names
        exported skipped result)
   (setq boundary-layer  (mcp-json-get-string params "boundary_layer"))
   (setq output-dir      (mcp-json-get-string params "output_dir"))
@@ -2569,7 +2579,10 @@
          (cons nil (strcat "No closed LWPOLYLINE on layer: " boundary-layer))
          (progn
            (setq n (sslength ss-boundary))
-           (setq exported "" skipped "" i 0)
+           (setq exported "" skipped "" i 0 used-names nil)
+           ;; _CP / _WP selection only sees objects inside the current view;
+           ;; zoom out first so off-screen frames and their text are found.
+           (command "_.ZOOM" "_E")
            (while (< i n)
              (setq ent (ssname ss-boundary i))
              (setq edata (entget ent))
@@ -2599,6 +2612,15 @@
                      (setq region-name (mcp-str-replace region-name "{layer}"
                        (cdr (assoc 8 edata))))
                      (setq region-name-clean (mcp-sanitize-filename region-name))
+                     ;; An empty or repeated name would make -WBLOCK stop at an
+                     ;; overwrite prompt and hang the dispatcher.
+                     (if (= region-name-clean "")
+                       (setq region-name-clean
+                         (strcat "region_" (mcp-pad-int (+ index-start-i i) index-pad-i))))
+                     (if (member (strcase region-name-clean) used-names)
+                       (setq region-name-clean
+                         (strcat region-name-clean "_" (mcp-pad-int (+ index-start-i i) index-pad-i))))
+                     (setq used-names (cons (strcase region-name-clean) used-names))
                      (setq out-path (strcat output-dir region-name-clean ".dwg"))
                      (if (findfile out-path) (vl-file-delete out-path))
                      (setvar "FILEDIA" 0)
@@ -2611,6 +2633,7 @@
                      (setq exported (strcat exported
                        "\"" (mcp-escape-string out-path) "\""))))))
              (setq i (1+ i)))
+           (command "_.ZOOM" "_P")
            (setq result (strcat "{\"count\":" (itoa n)
                                 ",\"exported\":[" exported "]"
                                 ",\"skipped\":[" skipped "]}"))
