@@ -1,4 +1,4 @@
-"""AutoCAD LT File IPC v2: request-specific trigger and atomic claim/cancel.
+"""AutoCAD LT File IPC v3: request-specific trigger and atomic claim/cancel.
 
 A new document loads the dispatcher before the first request, not after a failed
 pickup. Requests are never automatically replayed. Claimed timeouts retain intent;
@@ -24,7 +24,7 @@ from autocad_mcp.config import (
 )
 from autocad_mcp.ipc_protocol import (
     PROTOCOL, cancel_unclaimed, cancellation_proof, paths, publish, publish_request,
-    read_request,
+    read_request, remove_marker,
 )
 from autocad_mcp.native_input import post_expression
 from autocad_mcp.build import LOADED, require_unchanged, qualification
@@ -354,7 +354,6 @@ class FileIPCBackend(AutoCADBackend):
         publish_request(files["ready"], payload)
         archive = self._ipc_dir / "pcad-receipts"
         archive.mkdir(exist_ok=True)
-        completed = False
         # A proven cancellation means the request never ran; its pending marker
         # goes too, or e.g. a ping to a busy AutoCAD blocks every later dispatch.
         # Not after partial keyboard input: that leaves text in the command line.
@@ -386,7 +385,7 @@ class FileIPCBackend(AutoCADBackend):
                     try:
                         data = _redecode_cjk(_parse_result(files["result"].read_bytes()))
                         if data.get("request_id") == request_id:
-                            # A v2 result alone is not enough: require its original claim.
+                            # A v3 result alone is not enough: require its original claim.
                             if (
                                 not files["claimed"].exists()
                                 or read_request(files["claimed"]) != payload
@@ -397,22 +396,24 @@ class FileIPCBackend(AutoCADBackend):
                                     payload={"request_id": request_id},
                                 ), True
                             publish(archive / f"{request_id}.json", data)
-                            completed = True
+                            receipt = {'request_id':request_id, 'protocol':PROTOCOL,
+                                       'archive':str(archive/f'{request_id}.json'),
+                                       'delivery':delivery}
+                            receipt.update(self._remove_completed_marker(
+                                pending_file, archive, request_id))
                             return CommandResult(
                                 ok=data.get("ok", False),
                                 payload=data.get("payload"),
                                 error=data.get("error"),
-                                receipt={'request_id':request_id, 'protocol':PROTOCOL,
-                                         'archive':str(archive/f'{request_id}.json'),
-                                         'delivery':delivery},
+                                receipt=receipt,
                             ), True
                     except (ValueError, OSError):
                         pass
                 elapsed = time.monotonic() - start
                 claimed = files["claimed"].exists()
                 if time.monotonic() >= deadline or (not claimed and elapsed >= PICKUP_TIMEOUT):
-                    # Rename competes with the dispatcher's rename-before-read. Never
-                    # delete READY: a disappearance without proof is still uncertain.
+                    # Claim and cancellation compete for one exclusive decision directory.
+                    # A disappearance without proof is still uncertain.
                     cancelled = cancel_unclaimed(self._ipc_dir, request_id)
                     withdrawn = cancelled and await self._withdrawable(payload)
                     receipt = {
@@ -434,10 +435,35 @@ class FileIPCBackend(AutoCADBackend):
                     return CommandResult(ok=False, error=error, payload=receipt), not cancelled
                 await asyncio.sleep(POLL_INTERVAL)
         finally:
-            if completed or withdrawn:
-                pending_file.unlink(missing_ok=True)
             # Keep ready/claim/cancellation/result evidence even on process cancellation.
-            # An unresolved pending marker fences every other client until reconciled.
+            # An unresolved pending marker fences every other client until reconciled;
+            # a completed request clears it in _remove_completed_marker, a proven
+            # never-ran (withdrawn) request here.
+            if withdrawn:
+                pending_file.unlink(missing_ok=True)
+
+    @staticmethod
+    def _remove_completed_marker(pending_file: Path, archive: Path, request_id: str) -> dict:
+        """Clear a completed request's fence; keep the result if Windows holds it.
+
+        The idle worker's re-read can hold pcad-pending.json (WinError 32). The
+        request is complete and archived, so a bounded retry is safe; a marker that
+        stays is reported, archived and left as the fence for acknowledge
+        (ipc_protocol.MARKER_REMOVE_RULE). Nothing is re-dispatched.
+        """
+        try:
+            retries = remove_marker(pending_file)
+        except OSError as exc:
+            log.warning("pending_marker_retained", request_id=request_id, error=str(exc))
+            note = {"request_id": request_id, "protocol": PROTOCOL,
+                    "state": "completed_marker_retained", "error": str(exc)}
+            try:
+                publish(archive / f"{request_id}.marker-retained.json", note)
+            except OSError:
+                pass
+            return {"marker_retained": True, "marker_error": str(exc),
+                    "next": "acknowledge this request_id before the next dispatch"}
+        return {"marker_retries": retries} if retries else {}
 
     async def _withdrawable(self, payload: dict) -> bool:
         """May a cancelled request drop its pending marker? Legacy transport only.
@@ -463,10 +489,10 @@ class FileIPCBackend(AutoCADBackend):
         # A distinct filename namespace prevents legacy wildcard dispatchers from
         # consuming v2 requests, including delayed triggers from an old client.
         path = self._lisp_path.replace('"', '\\"')
-        expression = f'(mcp-dispatch-v2 "{request_id}")'
+        expression = f'(mcp-dispatch-v3 "{request_id}")'
         if AUTOLOAD_DISPATCHER:
             expression = (
-                f'(progn (if (not (equal *mcp-ipc-protocol* 2)) (load "{path}")) {expression})'
+                f'(progn (if (not (equal *mcp-ipc-protocol* 3)) (load "{path}")) {expression})'
             )
         return self._post_text(expression)
 

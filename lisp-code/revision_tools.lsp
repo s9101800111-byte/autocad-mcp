@@ -117,24 +117,88 @@
     (cons "rotation" (cdr (assoc 50 d)))
     (cons "attributes" (pcad:arr (if (= typ "INSERT") (pcad:attrs e))))
     (cons "dxf" (pcad:arr (pcad:dxf e))))))
+(defun pcad:find-font-file (name / resolved root)
+  (setq resolved (findfile name))
+  ;; Installed TrueType fonts can be outside AutoCAD's support search path.
+  ;; These checks prove file availability only, not that its glyphs rendered.
+  (if (and (not resolved) (member (vl-filename-directory name) '(nil ""))
+           (= (strcase (if (vl-filename-extension name) (vl-filename-extension name) "")) ".TTF"))
+    (progn
+      (if (setq root (getenv "WINDIR"))
+        (setq resolved (findfile (strcat root "/Fonts/" name))))
+      (if (and (not resolved) (setq root (getenv "LOCALAPPDATA")))
+        (setq resolved (findfile (strcat root "/Microsoft/Windows/Fonts/" name))))))
+  resolved)
+(defun pcad:resolve-font (name / resolved)
+  ;; Text styles can store extensionless SHX names. Do not count FONTALT or a
+  ;; font-map substitution as resolution of the requested resource.
+  (if (and (= (type name) 'STR) (/= name ""))
+    (progn
+      (setq resolved (pcad:find-font-file name))
+      (if (and (not resolved) (not (vl-filename-extension name)))
+        (progn
+          (setq resolved (pcad:find-font-file (strcat name ".shx")))
+          (if (not resolved) (setq resolved (pcad:find-font-file (strcat name ".ttf"))))))
+      resolved)))
+(defun pcad:font-status (name resolved)
+  (cond ((or (null name) (= name "")) "not_specified")
+        (resolved "resolved") (T "unresolved")))
+(defun pcad:text-styles (/ doc out s font bigfont resolved bigresolved)
+  (setq doc (vla-get-ActiveDocument (vlax-get-acad-object)) out nil)
+  (vlax-for s (vla-get-TextStyles doc)
+    (setq font (vla-get-FontFile s) bigfont (vla-get-BigFontFile s)
+          resolved (pcad:resolve-font font) bigresolved (pcad:resolve-font bigfont))
+    (setq out (cons (pcad:obj (list (cons "name" (vla-get-Name s))
+      (cons "font" font) (cons "resolved" resolved)
+      (cons "font_status" (pcad:font-status font resolved))
+      (cons "bigfont" bigfont) (cons "bigfont_resolved" bigresolved)
+      (cons "bigfont_status" (pcad:font-status bigfont bigresolved)))) out)))
+  (reverse out))
+(defun pcad:plot-style-names (lo)
+  ;; Plot-style folders are not necessarily in findfile's support search path.
+  ;; Ask AutoCAD for its current CTB/STB catalog instead.
+  (vla-RefreshPlotDeviceInfo lo)
+  (vlax-safearray->list (vlax-variant-value (vla-GetPlotStyleTableNames lo))))
+(defun pcad:plot-style-status (style enabled names known)
+  (cond
+    ((or (not enabled) (= style "") (= (strcase style) "NONE")) "not_required")
+    ((not known) "unverified")
+    ((member (strcase style) (mapcar 'strcase names)) "available")
+    (T "missing")))
+(defun pcad:plot-style-check (lo / saved names known style enabled moved)
+  ;; PLOT_SETTINGS_RULE: the catalog read refreshes the device, so the layout's plot settings are saved
+  ;; before it and put back after it for every caller (plot, preflight, inventory, export).
+  (setq saved (pcad:plot-settings lo)
+        style (vla-get-StyleSheet lo) enabled (= (vla-get-PlotWithPlotStyles lo) :vlax-true)
+        names (vl-catch-all-apply 'pcad:plot-style-names (list lo))
+        known (not (vl-catch-all-error-p names))
+        moved (pcad:plot-settings-put lo saved))
+  (if (not known) (setq names nil))
+  (list (cons "style_status" (pcad:plot-style-status style enabled names known))
+        (cons "available_plot_styles" (if known (pcad:arr names)))
+        (cons "settings_restored" (pcad:arr moved))))
 (defun pcad:layouts (/ doc out lo w h org)
   (setq doc (vla-get-ActiveDocument (vlax-get-acad-object)) out nil)
   (vlax-for lo (vla-get-Layouts doc)
     (vla-GetPaperSize lo 'w 'h)
-    (setq out (cons (pcad:obj (list
+    (setq out (cons (pcad:obj (append (list
       (cons "name" (vla-get-Name lo)) (cons "order" (vla-get-TabOrder lo))
       (cons "device" (vla-get-ConfigName lo)) (cons "media" (vla-get-CanonicalMediaName lo))
       (cons "style" (vla-get-StyleSheet lo)) (cons "plot_type" (vla-get-PlotType lo))
       (cons "paper_mm" (list w h)) (cons "rotation" (vla-get-PlotRotation lo))
       (cons "paper_units" (vla-get-PaperUnits lo))
-      (cons "scale" (vla-get-StandardScale lo)) (cons "plot_with_styles" (vla-get-PlotWithPlotStyles lo)))) out)))
+      (cons "scale" (vla-get-StandardScale lo)) (cons "plot_with_styles" (vla-get-PlotWithPlotStyles lo)))
+      (pcad:plot-style-check lo))) out)))
   (reverse out))
-(defun pcad:inventory (/ doc styles blocks origins out s b)
-  (setq doc (vla-get-ActiveDocument (vlax-get-acad-object)) styles nil blocks nil origins nil)
-  (vlax-for s (vla-get-TextStyles doc)
-    (setq styles (cons (pcad:obj (list (cons "name" (vla-get-Name s))
-      (cons "font" (vla-get-FontFile s)) (cons "resolved" (findfile (vla-get-FontFile s)))
-      (cons "bigfont" (vla-get-BigFontFile s)))) styles)))
+(defun pcad:resource-preflight (expected)
+  (pcad:assert-doc expected)
+  (pcad:obj (list (cons "drawing" (pcad:fullpath))
+    (cons "layouts" (pcad:arr (pcad:layouts)))
+    (cons "styles" (pcad:arr (pcad:text-styles)))
+    (cons "font_scope" "all_text_styles_including_unused")
+    (cons "rendering_verified" 'pcad-false))))
+(defun pcad:inventory (/ doc blocks origins out b)
+  (setq doc (vla-get-ActiveDocument (vlax-get-acad-object)) blocks nil origins nil)
   (vlax-for b (vla-get-Blocks doc)
     (setq origins (cons (pcad:obj (list (cons "name" (vla-get-Name b))
       (cons "origin" (vlax-safearray->list (vlax-variant-value (vla-get-Origin b)))))) origins))
@@ -142,7 +206,7 @@
       (setq blocks (cons (pcad:obj (list (cons "name" (vla-get-Name b))
         (cons "path" (pcad:prop b 'Path)))) blocks))))
   (pcad:obj (list (cons "version" pcad:version) (cons "drawing" (pcad:fullpath))
-    (cons "layouts" (pcad:arr (pcad:layouts))) (cons "styles" (pcad:arr (reverse styles)))
+    (cons "layouts" (pcad:arr (pcad:layouts))) (cons "styles" (pcad:arr (pcad:text-styles)))
     (cons "block_origins" (pcad:arr (reverse origins))) (cons "xrefs" (pcad:arr (reverse blocks))))))
 (defun pcad:export (expected path / f ss i count blocks b e)
   (pcad:assert-doc expected)
@@ -440,18 +504,125 @@
   (foreach p vars (setvar (car p) (cdr p)))
   (vla-EndUndoMark doc) (vla-Regen doc 1)
   (if (vl-catch-all-error-p result) (pcad:fail (pcad:message result)) result))
-(defun pcad:plot-work (expected layout path / doc lo result)
+;; PLOT_SETTINGS_RULE: the plot-style catalog read (RefreshPlotDeviceInfo) can reset a layout's paper
+;; units, media, scale and placement to the device defaults; an A1 sheet drawn in mm at 1:1 then plots in
+;; inches as a near-blank page (field case 2026-12-05, 1979-byte PDFs reported ok). pcad:plot-style-check reads
+;; the settings before the refresh and puts back every one that moved, for every caller; a setting that will
+;; not return refuses PLOT_SETTINGS_NOT_RESTORED. Computed values are neither restored nor compared: the
+;; custom scale when a standard scale is used, the standard scale when it is not, the origin when centred.
+;; A sheet plotted as its layout (PlotType acLayout) has its centring neither restored nor compared: AutoCAD LT 2027
+;; refuses CenterPlot there ("Automation Error. Invalid input", qualification 2026-12-05). Its origin (the page-setup
+;; plot offset) is still restored and compared.
+(defun pcad:plot-settings (lo / cn cd)
+  (vla-GetCustomScale lo 'cn 'cd)
+  (list (cons "media" (vla-get-CanonicalMediaName lo)) (cons "units" (vla-get-PaperUnits lo))
+        (cons "rotation" (vla-get-PlotRotation lo)) (cons "type" (vla-get-PlotType lo))
+        (cons "custom" (list cn cd)) (cons "use_standard" (vla-get-UseStandardScale lo))
+        (cons "standard" (vla-get-StandardScale lo)) (cons "center" (vla-get-CenterPlot lo))
+        (cons "origin" (vlax-safearray->list (vlax-variant-value (vla-get-PlotOrigin lo))))))
+(defun pcad:plot-settings-keys (saved)
+  ;; restore order: media and units first, the scale flag before the scale it selects
+  (append '("media" "units" "rotation" "type" "use_standard")
+          (if (= (cdr (assoc "use_standard" saved)) :vlax-true) '("standard") '("custom"))
+          (if (= (cdr (assoc "type" saved)) 5)
+            '("origin")
+            (cons "center" (if (= (cdr (assoc "center" saved)) :vlax-false) '("origin"))))))
+(defun pcad:plot-settings-pick (settings keys) (mapcar '(lambda (k) (assoc k settings)) keys))
+(defun pcad:plot-setting-put (lo k v)
+  (cond ((= k "media") (vla-put-CanonicalMediaName lo v))
+        ((= k "units") (vla-put-PaperUnits lo v))
+        ((= k "rotation") (vla-put-PlotRotation lo v))
+        ((= k "type") (vla-put-PlotType lo v))
+        ((= k "custom") (vla-SetCustomScale lo (car v) (cadr v)))
+        ((= k "use_standard") (vla-put-UseStandardScale lo v))
+        ((= k "standard") (vla-put-StandardScale lo v))
+        ((= k "center") (vla-put-CenterPlot lo v))
+        ((= k "origin") (vla-put-PlotOrigin lo (vlax-make-variant
+          (vlax-safearray-fill (vlax-make-safearray vlax-vbDouble '(0 . 1)) v))))))
+(defun pcad:plot-settings-put (lo saved / keys v moved)
+  (setq keys (pcad:plot-settings-keys saved))
+  (foreach k keys
+    (setq v (cdr (assoc k saved)))
+    (if (not (equal v (cdr (assoc k (pcad:plot-settings lo))) 1e-9))
+      (progn (setq moved (cons k moved))
+             (vl-catch-all-apply 'pcad:plot-setting-put (list lo k v)))))
+  (pcad:require (equal (pcad:plot-settings-pick (pcad:plot-settings lo) keys) (pcad:plot-settings-pick saved keys) 1e-9)
+    (strcat "PLOT_SETTINGS_NOT_RESTORED: " (pcad:join (reverse moved) " ")))
+  (reverse moved))
+;; PLOT_PAPER_UNITS_RULE: a paper-space layout plotted as its layout (PlotType acLayout) at 1:1 or a custom
+;; scale is checked before any PDF is written. Its plottable content is every entity except viewports that is
+;; visible and on a layer that is on, thawed, plottable and not Defpoints. The check compares sizes, so the
+;; sheet margins and the plot origin do not matter:
+;;  - pass: the content box fits the sheet (2 % tolerance);
+;;  - refused PLOT_PAPER_UNITS_MISMATCH: the paper units are inches, the box fits the sheet only when read in
+;;    mm, and fewer than half the entities lie on the inch sheet. This is the field failure;
+;;  - overflow: any other content beyond the sheet. It is reported and the plot goes ahead.
+;; Model, fit-to-paper and other standard scales are not scanned ("skipped"). The plottable entity count
+;; feeds the PDF check (revision.py PLOT_RENDER_RULE).
+(defun pcad:layout-content (doc lo / n p q mn mx boxes cache name hit l)
+  (setq n 0)
+  (vlax-for o (vla-get-Block lo)
+    (setq name (vla-get-Layer o) hit (assoc name cache))
+    (if (not hit)
+      (setq l (vla-Item (vla-get-Layers doc) name)
+            hit (cons name (and (/= (strcase name) "DEFPOINTS") (= (vla-get-LayerOn l) :vlax-true)
+                                (= (vla-get-Freeze l) :vlax-false) (= (vla-get-Plottable l) :vlax-true)))
+            cache (cons hit cache)))
+    (if (and (cdr hit) (/= (vla-get-ObjectName o) "AcDbViewport") (/= (vl-catch-all-apply 'vla-get-Visible (list o)) :vlax-false))
+      (progn
+        (setq n (1+ n) p nil q nil)
+        (if (not (vl-catch-all-error-p (vl-catch-all-apply 'vla-GetBoundingBox (list o 'p 'q))))
+          (setq p (vlax-safearray->list p) q (vlax-safearray->list q) boxes (cons (list p q) boxes)
+                mn (if mn (mapcar 'min mn p) p) mx (if mx (mapcar 'max mx q) q))))))
+  (list n mn mx boxes))
+(defun pcad:sheet-size (lo / w h cn cd k r s)
+  ;; sheet width and height in layout drawing units, or nil when the scale is not checked
+  (vla-GetPaperSize lo 'w 'h) (vla-GetCustomScale lo 'cn 'cd)
+  (setq k (cond ((= (vla-get-PaperUnits lo) 0) 25.4) ((= (vla-get-PaperUnits lo) 1) 1.0))
+        r (cond ((= (vla-get-UseStandardScale lo) :vlax-false) (if (> cn 0) (/ cd cn)))
+                ((= (vla-get-StandardScale lo) 16) 1.0)))
+  (if (member (vla-get-PlotRotation lo) '(1 3)) (setq s w w h h s))
+  (if (and k r) (list (* (/ w k) r) (* (/ h k) r))))
+(defun pcad:box-fits (mn mx sheet f)
+  (and (<= (- (car mx) (car mn)) (* 1.02 f (car sheet))) (<= (- (cadr mx) (cadr mn)) (* 1.02 f (cadr sheet)))))
+(defun pcad:boxes-on-sheet (boxes sheet / tw th)
+  (setq tw (* 0.02 (car sheet)) th (* 0.02 (cadr sheet)))
+  (length (vl-remove-if-not '(lambda (b) (and (>= (car (car b)) (- tw)) (>= (cadr (car b)) (- th))
+    (<= (car (cadr b)) (+ (car sheet) tw)) (<= (cadr (cadr b)) (+ (cadr sheet) th)))) boxes)))
+(defun pcad:extents-check (doc lo / sheet content mn mx boxes)
+  (if (and (= (vla-get-ModelType lo) :vlax-false) (= (vla-get-PlotType lo) 5) (setq sheet (pcad:sheet-size lo)))
+    (progn
+      (setq content (pcad:layout-content doc lo) mn (cadr content) mx (caddr content) boxes (cadddr content))
+      (cond
+        ((not mn) (list (car content) "skipped"))
+        ((pcad:box-fits mn mx sheet 1.0) (list (car content) "pass"))
+        (T
+          (pcad:require (not (and (= (vla-get-PaperUnits lo) 0) (pcad:box-fits mn mx sheet 25.4)
+                                  (< (* 2 (pcad:boxes-on-sheet boxes sheet)) (length boxes))))
+            (strcat "PLOT_PAPER_UNITS_MISMATCH: content " (rtos (car mn) 2 1) "," (rtos (cadr mn) 2 1) " to "
+                    (rtos (car mx) 2 1) "," (rtos (cadr mx) 2 1) " fits the sheet " (rtos (car sheet) 2 1) " x "
+                    (rtos (cadr sheet) 2 1) " only in mm; the layout's paper units are inches"))
+          (list (car content) "overflow"))))
+    (list 0 "skipped")))
+(defun pcad:plot-work (expected layout path / doc lo result style-check status extents)
   (pcad:assert-doc expected)
   (pcad:require (not (findfile path)) "PLOT_OUTPUT_EXISTS")
   (setq doc (vla-get-ActiveDocument (vlax-get-acad-object)) lo (vla-Item (vla-get-Layouts doc) layout))
   (pcad:require (/= (vla-get-ConfigName lo) "None") "PLOT_DEVICE_REQUIRED")
+  (setq style-check (pcad:plot-style-check lo) status (cdr (assoc "style_status" style-check)))
+  (pcad:require (/= status "missing") "PLOT_STYLE_MISSING; run revision.preflight")
+  (pcad:require (/= status "unverified") "PLOT_STYLE_UNVERIFIED; run revision.preflight")
+  (setq extents (pcad:extents-check doc lo))
   (vla-put-ActiveLayout doc lo) (setvar "BACKGROUNDPLOT" 0)
   (setq result (vla-PlotToFile (vla-get-Plot doc) path))
   (pcad:require (= result :vlax-true) "PLOT_FAILED")
   (pcad:require (and (findfile path) (> (vl-file-size path) 0)) "PLOT_OUTPUT_MISSING")
   (pcad:json (pcad:obj (list (cons "path" path) (cons "layout" layout) (cons "bytes" (vl-file-size path))
     (cons "device" (vla-get-ConfigName lo)) (cons "media" (vla-get-CanonicalMediaName lo))
-    (cons "style" (vla-get-StyleSheet lo))))))
+    (cons "style" (vla-get-StyleSheet lo)) (cons "style_status" status)
+    (cons "paper_units" (vla-get-PaperUnits lo)) (assoc "settings_restored" style-check)
+    (cons "plottable_entities" (car extents)) (cons "extents_check" (cadr extents))
+    (cons "styles" (pcad:arr (pcad:text-styles))) (cons "rendering_verified" 'pcad-false)))))
 (defun pcad:plot (expected layout path / bg tab result)
   (setq bg (getvar "BACKGROUNDPLOT") tab (getvar "CTAB"))
   (setq result (vl-catch-all-apply 'pcad:plot-work (list expected layout path)))

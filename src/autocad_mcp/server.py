@@ -16,6 +16,7 @@ from autocad_mcp.client import (
     _json,
     _safe,
     add_screenshot_if_available,
+    lisp_result_failure,
     get_backend,
 )
 
@@ -241,8 +242,16 @@ async def entity(
     Read operations:
       list              — layer? → list entities
       count             — layer? → count entities
-      get               — entity_id → entity details
-      get_selection     — Read the user's current pick/grip selection in AutoCAD.
+      get               — entity_id → entity details.
+                          LWPOLYLINE/POLYLINE: points, bulges, closed, length, area
+                          (null when open). Bulged segments count as arcs in length
+                          and area. 3D POLYLINE: [x,y,z] points, length, area null.
+                          Polyface/mesh: unsupported with reason.
+                          HATCH: hatch_style, boundaries (per loop: path_type,
+                          external, outermost, points, area), area = net hatched area
+                          (islands subtracted), area_approximate and area_note when
+                          the area is approximate or could not be computed.
+      get_selection    — Read the user's current pick/grip selection in AutoCAD.
                           data: {limit?}  (File IPC only — needs interactive AutoCAD.)
       query             — Filter entities without round-tripping each handle.
                           data: {layer?, etype?, text?, window?: [x1,y1,x2,y2], mode?, limit?}
@@ -980,6 +989,20 @@ async def view(
 # ==========================================================================
 
 
+def _launched_jobs():
+    """Owned AutoCAD processes for system.status; a registry fault is reported, not raised."""
+    import sys
+
+    if sys.platform != "win32":
+        return []
+    try:
+        from autocad_mcp.launch_registry import instances
+
+        return instances()
+    except Exception as e:
+        return {"error": str(e)}
+
+
 @mcp.tool(annotations={"title": "AutoCAD MCP System", "readOnlyHint": True}, structured_output=False)
 @_safe("system")
 async def system(
@@ -1000,12 +1023,20 @@ async def system(
                       later re-inits ("" clears it). Without it, the front-most
                       window with mcp_dispatch.lsp loaded is used. The env var
                       AUTOCAD_MCP_WINDOW sets a default.
-      revision      — Journaled native batch/read/export_page/frames/plot/save/checkpoint. data: {action, drawing, ...}
+      revision      — Journaled native preflight/batch/read/export_page/frames/plot/save/checkpoint. data: {action, drawing, ...}
       desktop       — Read Windows state/pending receipt without IPC init; data: {screenshot_path?}.
       worker        — File queue lifecycle. data: {action: observe|prepare|stop|renew, drawing?, session?}. Renew saves and renews the same document; others bypass IPC init.
-      job           — Isolated AutoCAD LT job. launch: {action, drawing, ipc_dir, executable}; observe/attach/close: {action, path: absolute job.json}. No keyboard input; close saves first.
+      job           — Isolated AutoCAD LT job, one drawing per process, /b startup loads the dispatcher.
+                      open: {action, drawing, template?, ipc_dir?, executable?, timeout_s?} launches an owned
+                      process, waits for its worker, attaches and pings; template (.dwt/.dwg path or "house")
+                      creates drawing, never overwriting. launch: same fields, no wait. list: owned processes.
+                      observe/attach/close: {action, path: absolute job.json}. close saves first and acts only
+                      on a PID this server launched; a worker already stopped closes without a save only when
+                      observe shows DBMOD 0 and no pending request, else refuses by name. No keyboard input.
       acknowledge   — Acknowledge reconciled completion or proven v2 cancellation. data: {request_id}
       execute_lisp  — Execute arbitrary AutoLISP code (File IPC only). data: {code}
+                      A result string starting "ERROR:" (a wrapper's caught error) fails the call:
+                      ok:false, error LISP_RESULT_ERROR, the string kept in payload.result.
 
     revision/execute_lisp accept data.screenshot_path (new absolute PNG); saved evidence
     includes bytes/hash. include_screenshot also attaches the image. No mutation retry.
@@ -1016,8 +1047,16 @@ async def system(
         from autocad_mcp.native_job import manage
         return _json(await manage(data))
     elif operation == "status" or operation == "get_backend":
-        backend = await get_backend()
+        launched = _launched_jobs() if operation == "status" else None
+        try:
+            backend = await get_backend()
+        except Exception as e:
+            if launched is None:
+                raise
+            return _json({"ok": False, "error": str(e), "launched_jobs": launched})
         result = await backend.status()
+        if launched is not None and isinstance(result.payload, dict):
+            result.payload["launched_jobs"] = launched
         return await add_screenshot_if_available(result, include_screenshot)
     elif operation == "health":
         try:
@@ -1096,7 +1135,7 @@ async def system(
         backend = await get_backend()
         if not data.get("code"):
             return _json({"error": "data.code is required"})
-        result = await backend.execute_lisp(data["code"])
+        result = lisp_result_failure(await backend.execute_lisp(data["code"]))
         return await add_screenshot_if_available(result, include_screenshot, screenshot_path)
     else:
         return _json({"error": f"Unknown system operation: {operation}"})

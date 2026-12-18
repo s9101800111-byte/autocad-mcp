@@ -1,9 +1,9 @@
-;;; mcp_dispatch.lsp — File-based IPC dispatcher for AutoCAD MCP v3.2 / IPC v2
+;;; mcp_dispatch.lsp — File-based IPC dispatcher for AutoCAD MCP v3.2 / IPC v3
 ;;;
 ;;; Protocol:
-;;;   1. Python publishes pcad-v2-{id}.ready.json and a pending intent.
-;;;   2. Python invokes mcp-dispatch-v2 with that exact request ID.
-;;;   3. Rename ready to claimed BEFORE reading; cancellation wins otherwise.
+;;;   1. Python publishes pcad-v3-{id}.ready.json and a pending intent.
+;;;   2. Python invokes mcp-dispatch-v3 with that exact request ID.
+;;;   3. Exclusively create the decision directory, then move READY -> CLAIMED.
 ;;;   4. Python reads the matching atomic result; all evidence is retained.
 ;;; Legacy c:mcp-dispatch remains for older clients in its separate namespace.
 ;;;
@@ -218,6 +218,222 @@
 )
 
 ;; -----------------------------------------------------------------------
+;; Geometry helpers for entity-get (LWPOLYLINE/POLYLINE/HATCH)
+;; Bulged segments are circular arcs: arc length, and the circular segment
+;; between chord and arc in the area. Length and area come from AutoCAD's
+;; own curve/Area properties when they answer; otherwise they are computed
+;; from the vertices and bulges (DXF 42), as the ezdxf backend does.
+;; -----------------------------------------------------------------------
+
+(defun mcp-assoc-all (key alist / result pair)
+  "Return list of cdr values for every entry in alist whose car matches key,
+   in original order. Needed because LWPOLYLINE stores one group-10 entry per
+   vertex, and plain (assoc) only ever returns the first match."
+  (setq result '())
+  (foreach pair alist
+    (if (= (car pair) key)
+      (setq result (cons (cdr pair) result))
+    )
+  )
+  (reverse result)
+)
+
+(defun mcp-safe-number (fn args / r)
+  "Apply fn to args; the number it returns, or nil on any error."
+  (setq r (vl-catch-all-apply fn args))
+  (if (and (not (vl-catch-all-error-p r)) (numberp r)) r nil)
+)
+
+(defun mcp-native-length (ent / end-param)
+  "Curve length from AutoCAD (vlax-curve), nil when unavailable."
+  (vl-catch-all-apply 'vl-load-com nil)
+  (setq end-param (mcp-safe-number 'vlax-curve-getEndParam (list ent)))
+  (if end-param (mcp-safe-number 'vlax-curve-getDistAtParam (list ent end-param)) nil)
+)
+
+(defun mcp-native-area (ent / obj)
+  "Area property from AutoCAD (net of islands for a HATCH), nil when unavailable."
+  (vl-catch-all-apply 'vl-load-com nil)
+  (setq obj (vl-catch-all-apply 'vlax-ename->vla-object (list ent)))
+  (if (vl-catch-all-error-p obj) nil (mcp-safe-number 'vla-get-Area (list obj)))
+)
+
+(defun mcp-bulge-segment (p1 p2 b / chord theta radius seg)
+  "(length signed-area-term) of the segment p1 -> p2 with bulge b."
+  (setq chord (distance (list (car p1) (cadr p1) 0.0) (list (car p2) (cadr p2) 0.0)))
+  (if (or (null b) (equal b 0.0 1e-12) (equal chord 0.0 1e-12))
+    (list chord 0.0)
+    (progn
+      (setq theta (* 4.0 (atan (abs b))))
+      (setq radius (/ chord (* 2.0 (sin (/ theta 2.0)))))
+      (setq seg (* 0.5 radius radius (- theta (sin theta))))
+      (list (* radius theta) (if (< b 0) (- seg) seg))
+    )
+  )
+)
+
+(defun mcp-polyline-geometry (pts bulges closed / n i stop p1 p2 seg len sum)
+  "(length area) of a 2D polyline honouring bulges; area is nil when open.
+   A closed polyline includes its closing segment (last vertex's bulge)."
+  (setq n (length pts) len 0.0 sum 0.0 i 0)
+  (setq stop (if closed n (1- n)))
+  (while (< i stop)
+    (setq p1 (nth i pts) p2 (nth (rem (1+ i) n) pts))
+    (setq seg (mcp-bulge-segment p1 p2 (nth i bulges)))
+    (setq len (+ len (car seg)))
+    (setq sum (+ sum (* 0.5 (- (* (car p1) (cadr p2)) (* (car p2) (cadr p1)))) (cadr seg)))
+    (setq i (1+ i))
+  )
+  (list len (if closed (abs sum) nil))
+)
+
+(defun mcp-polyline3d-length (pts closed / n i stop total)
+  "Straight-segment length of a 3D polyline."
+  (setq n (length pts) total 0.0 i 0)
+  (setq stop (if closed n (1- n)))
+  (while (< i stop)
+    (setq total (+ total (distance (nth i pts) (nth (rem (1+ i) n) pts))))
+    (setq i (1+ i))
+  )
+  total
+)
+
+(defun mcp-num-json (x)
+  "A number as JSON, or null."
+  (if x (rtos x 2 6) "null")
+)
+
+(defun mcp-points-to-json (pts / s first pt)
+  "Format a list of (x y [z]) points as a JSON array of [x,y] pairs."
+  (setq s "[" first T)
+  (foreach pt pts
+    (if (not first) (setq s (strcat s ",")))
+    (setq first nil)
+    (setq s (strcat s "[" (rtos (car pt) 2 6) "," (rtos (cadr pt) 2 6) "]"))
+  )
+  (strcat s "]")
+)
+
+(defun mcp-points3-to-json (pts / s first pt)
+  "Format a list of (x y z) points as a JSON array of [x,y,z] triples."
+  (setq s "[" first T)
+  (foreach pt pts
+    (if (not first) (setq s (strcat s ",")))
+    (setq first nil)
+    (setq s (strcat s "[" (rtos (car pt) 2 6) "," (rtos (cadr pt) 2 6) ","
+                    (rtos (if (caddr pt) (caddr pt) 0.0) 2 6) "]"))
+  )
+  (strcat s "]")
+)
+
+(defun mcp-numbers-to-json (nums / s first x)
+  "Format a list of numbers as a JSON array."
+  (setq s "[" first T)
+  (foreach x nums
+    (if (not first) (setq s (strcat s ",")))
+    (setq first nil)
+    (setq s (strcat s (rtos x 2 6)))
+  )
+  (strcat s "]")
+)
+
+(defun mcp-polyline-json (ent pts bulges closed / geom len area)
+  "JSON fields of a 2D polyline: points, bulges, closed, length, area (null if open)."
+  (setq geom (mcp-polyline-geometry pts bulges closed))
+  (setq len (mcp-native-length ent))
+  (if (null len) (setq len (car geom)))
+  (setq area (if closed (mcp-native-area ent) nil))
+  (if (and closed (null area)) (setq area (cadr geom)))
+  (strcat ",\"points\":" (mcp-points-to-json pts)
+          ",\"bulges\":" (mcp-numbers-to-json bulges)
+          ",\"closed\":" (if closed "true" "false")
+          ",\"length\":" (rtos len 2 6)
+          ",\"area\":" (mcp-num-json area))
+)
+
+(defun mcp-hatch-get-json (ent ent-data handle elayer
+                           / prefix style-code style num-paths remaining k flag
+                             has-bulge closed-flag nverts vcount vpts vbulges geom
+                             loops loop-json all-poly poly-area area note)
+  "HATCH payload: per-loop boundaries (polyline loops with points and bulges;
+   edge loops by type only) and the net area. The area is AutoCAD's own Area
+   property (islands subtracted by the hatch style). Without it, a single
+   polyline loop is computed from its vertices and bulges; any other boundary
+   returns area null with area_note, never a silent sum of loops."
+  (setq prefix (strcat "{\"type\":\"HATCH\",\"handle\":\"" handle "\",\"layer\":\"" elayer "\""))
+  (setq style-code (cdr (assoc 75 ent-data)))
+  (setq style (cond ((= style-code 0) "normal") ((= style-code 1) "outer")
+                    ((= style-code 2) "ignore") (t "unknown")))
+  (setq num-paths (cdr (assoc 91 ent-data)))
+  (if (null num-paths) (setq num-paths 0))
+  (setq remaining (cdr (member (assoc 91 ent-data) ent-data)))
+  (setq loops "" k 0 all-poly T poly-area nil)
+  (while (< k num-paths)
+    (while (and remaining (/= (caar remaining) 92))
+      (setq remaining (cdr remaining))
+    )
+    (if remaining
+      (progn
+        (setq flag (cdar remaining) remaining (cdr remaining))
+        (setq loop-json (strcat "{\"external\":" (if (= 1 (logand flag 1)) "true" "false")
+                                ",\"outermost\":" (if (= 16 (logand flag 16)) "true" "false")))
+        (if (= 2 (logand flag 2))
+          (progn
+            (setq has-bulge (cdr (assoc 72 remaining)))
+            (setq closed-flag (cdr (assoc 73 remaining)))
+            (setq nverts (cdr (assoc 93 remaining)))
+            (setq vpts '() vbulges '() vcount 0)
+            (while (and remaining (< vcount nverts))
+              (while (and remaining (/= (caar remaining) 10))
+                (setq remaining (cdr remaining))
+              )
+              (if remaining
+                (progn
+                  (setq vpts (cons (cdar remaining) vpts) remaining (cdr remaining))
+                  (if (and remaining (= (caar remaining) 42))
+                    (setq vbulges (cons (cdar remaining) vbulges) remaining (cdr remaining))
+                    (setq vbulges (cons 0.0 vbulges))
+                  )
+                )
+              )
+              (setq vcount (1+ vcount))
+            )
+            (setq vpts (reverse vpts) vbulges (reverse vbulges))
+            (setq geom (mcp-polyline-geometry vpts vbulges T))
+            (setq poly-area (cadr geom))
+            (setq loop-json (strcat loop-json ",\"path_type\":\"polyline\""
+                                    ",\"points\":" (mcp-points-to-json vpts)
+                                    ",\"bulges\":" (mcp-numbers-to-json vbulges)
+                                    ",\"closed\":" (if (= closed-flag 1) "true" "false")
+                                    ",\"area\":" (rtos poly-area 2 6) "}"))
+          )
+          (progn
+            (setq all-poly nil)
+            (setq loop-json (strcat loop-json ",\"path_type\":\"edge\"}"))
+          )
+        )
+        (setq loops (strcat loops (if (= k 0) "" ",") loop-json))
+      )
+      (setq all-poly nil)
+    )
+    (setq k (1+ k))
+  )
+  (setq area (mcp-native-area ent) note nil)
+  (if (null area)
+    (if (and all-poly (= num-paths 1))
+      (setq area poly-area)
+      (setq note "AutoCAD returned no Area and the boundary has islands or edge loops; not computed")
+    )
+  )
+  (strcat prefix ",\"hatch_style\":\"" style "\""
+          ",\"boundaries\":[" loops "]"
+          ",\"area\":" (mcp-num-json area)
+          ",\"area_approximate\":false"
+          (if note (strcat ",\"area_note\":\"" note "\"") "")
+          "}")
+)
+
+;; -----------------------------------------------------------------------
 ;; Command dispatcher — WHITELIST ONLY, no eval
 ;; -----------------------------------------------------------------------
 
@@ -392,7 +608,15 @@
      (progn
        (setq path (mcp-json-get-string params-json "path"))
        (if path
-         (progn (command "_.SAVEAS" "DXF" path) (cons T (strcat "\"" path "\"")))
+         (progn
+           (setvar "FILEDIA" 0)
+           ;; DXF asks for the precision before the file name: "" keeps the
+           ;; default. An existing file asks to be replaced.
+           (if (findfile path)
+             (command "_.SAVEAS" "_DXF" "" path "_Y")
+             (command "_.SAVEAS" "_DXF" "" path))
+           (setvar "FILEDIA" 1)
+           (cons T (strcat "\"" (mcp-escape-string path) "\"")))
          (cons nil "Save path required"))))
 
     ((= cmd-name "drawing-purge")
@@ -555,13 +779,15 @@
   (if (not color) (setq color "white"))
   (if (not linetype) (setq linetype "CONTINUOUS"))
   (setq existed (tblsearch "LAYER" name))
-  (if existed
-    (mcp-layer-apply name color linetype nil)   ; update instead of silently ignoring
-    (ensure_layer_exists name color linetype))
+  ;; Creating an existing layer is a no-op, just like the ezdxf backend.
+  ;; Defaults (or explicit create arguments) must not restyle existing geometry.
+  ;; Deliberate changes belong to layer.set_properties.
+  (if (not existed) (ensure_layer_exists name color linetype))
   (setq d (tblsearch "LAYER" name))
   (cons T (strcat "{\"name\":\"" (mcp-escape-string name) "\",\"color\":" (itoa (abs (cdr (assoc 62 d))))
                   ",\"linetype\":\"" (mcp-escape-string (cdr (assoc 6 d))) "\",\"created\":"
-                  (if existed "false" "true") "}"))
+                  (if existed "false" "true") ",\"existed\":"
+                  (if existed "true" "false") "}"))
 )
 
 (defun mcp-cmd-layer-set-current (params / name)
@@ -727,13 +953,17 @@
     (if (not (findfile code-file))
       (cons nil (strcat "Code file not found: " code-file))
       (progn
-        ;; Suppress SECURELOAD dialog for MCP temp files
+        ;; Suppress SECURELOAD dialog for MCP temp files. Some builds refuse
+        ;; this setvar; that must not abort the command.
         (setq old-secureload (getvar "SECURELOAD"))
-        (setvar "SECURELOAD" 0)
+        (vl-catch-all-apply 'setvar (list "SECURELOAD" 0))
         (setq result (vl-catch-all-apply 'load (list code-file)))
-        (setvar "SECURELOAD" old-secureload)
+        (if old-secureload (vl-catch-all-apply 'setvar (list "SECURELOAD" old-secureload)))
         (if (vl-catch-all-error-p result)
-          (cons nil (strcat "LISP error: " (vl-catch-all-error-message result)))
+          (cons nil (strcat "LISP error: " (vl-catch-all-error-message result)
+                            (if (wcmatch (strcase (vl-catch-all-error-message result)) "*CANCEL*")
+                              " (add the IPC directory to Options > Files > Trusted Locations)"
+                              "")))
           (cons T (strcat "\"" (mcp-escape-string (vl-princ-to-string result)) "\""))
         )
       )
@@ -912,7 +1142,10 @@
   (setq ratio (mcp-json-get-number params "ratio"))
   (setq layer (mcp-json-get-string params "layer"))
   (if layer (progn (ensure_layer_exists layer "white" "CONTINUOUS") (set_current_layer layer)))
-  (command "_ELLIPSE" "_C" (list cx cy 0.0) (list mx my 0.0) ratio)
+  ;; (major_x, major_y) is the major-axis endpoint. The next prompt asks for the
+  ;; distance from the center to the other axis, not the ratio.
+  (command "_ELLIPSE" "_C" (list cx cy 0.0) (list mx my 0.0)
+           (* ratio (distance (list cx cy) (list mx my))))
   (cons T (strcat "{\"entity_type\":\"ELLIPSE\",\"handle\":\"" (cdr (assoc 5 (entget (entlast)))) "\"}"))
 )
 
@@ -960,7 +1193,8 @@
 
 ;; --- Entity query: get ---
 
-(defun mcp-cmd-entity-get (params / entity-id ent ent-data etype handle elayer result)
+(defun mcp-cmd-entity-get (params / entity-id ent ent-data etype handle elayer result
+                                    vpts vbulges flag is-closed len sub-ent sub-data pair)
   (setq entity-id (mcp-json-get-string params "entity_id"))
   (if (= entity-id "last")
     (setq ent (entlast))
@@ -973,20 +1207,88 @@
       (setq etype (cdr (assoc 0 ent-data)))
       (setq handle (cdr (assoc 5 ent-data)))
       (setq elayer (cdr (assoc 8 ent-data)))
-      (setq result (strcat "{\"type\":\"" etype "\",\"handle\":\"" handle "\",\"layer\":\"" elayer "\""))
-      ;; Add type-specific info
       (cond
-        ((= etype "LINE")
-         (setq result (strcat result
-           ",\"start\":[" (rtos (car (cdr (assoc 10 ent-data))) 2 6) "," (rtos (cadr (cdr (assoc 10 ent-data))) 2 6) "]"
-           ",\"end\":[" (rtos (car (cdr (assoc 11 ent-data))) 2 6) "," (rtos (cadr (cdr (assoc 11 ent-data))) 2 6) "]")))
-        ((= etype "CIRCLE")
-         (setq result (strcat result
-           ",\"center\":[" (rtos (car (cdr (assoc 10 ent-data))) 2 6) "," (rtos (cadr (cdr (assoc 10 ent-data))) 2 6) "]"
-           ",\"radius\":" (rtos (cdr (assoc 40 ent-data)) 2 6))))
+        ;; HATCH has its own JSON builder (needs the raw group-code sequence,
+        ;; not just assoc lookups) — return it directly.
+        ((= etype "HATCH")
+         (cons T (mcp-hatch-get-json ent ent-data handle elayer)))
+        (t
+         (progn
+           (setq result (strcat "{\"type\":\"" etype "\",\"handle\":\"" handle "\",\"layer\":\"" elayer "\""))
+           ;; Add type-specific info
+           (cond
+             ((= etype "LINE")
+              (setq result (strcat result
+                ",\"start\":[" (rtos (car (cdr (assoc 10 ent-data))) 2 6) "," (rtos (cadr (cdr (assoc 10 ent-data))) 2 6) "]"
+                ",\"end\":[" (rtos (car (cdr (assoc 11 ent-data))) 2 6) "," (rtos (cadr (cdr (assoc 11 ent-data))) 2 6) "]")))
+             ((= etype "CIRCLE")
+              (setq result (strcat result
+                ",\"center\":[" (rtos (car (cdr (assoc 10 ent-data))) 2 6) "," (rtos (cadr (cdr (assoc 10 ent-data))) 2 6) "]"
+                ",\"radius\":" (rtos (cdr (assoc 40 ent-data)) 2 6))))
+             ((= etype "LWPOLYLINE")
+              (progn
+                ;; Each vertex is a group 10 followed (later) by its bulge, group 42.
+                (setq vpts '() vbulges '())
+                (foreach pair ent-data
+                  (cond
+                    ((= (car pair) 10)
+                     (setq vpts (cons (cdr pair) vpts) vbulges (cons 0.0 vbulges)))
+                    ((and (= (car pair) 42) vbulges)
+                     (setq vbulges (cons (cdr pair) (cdr vbulges))))
+                  )
+                )
+                (setq vpts (reverse vpts) vbulges (reverse vbulges))
+                (setq flag (cdr (assoc 70 ent-data)))
+                (if (not flag) (setq flag 0))
+                (setq is-closed (= 1 (logand flag 1)))
+                (setq result (strcat result (mcp-polyline-json ent vpts vbulges is-closed)))
+              ))
+             ((= etype "POLYLINE")
+              (progn
+                (setq flag (cdr (assoc 70 ent-data)))
+                (if (not flag) (setq flag 0))
+                (setq is-closed (= 1 (logand flag 1)))
+                (if (/= 0 (logand flag 80))
+                  ;; 16 = 3D polygon mesh, 64 = polyface mesh
+                  (setq result (strcat result
+                    ",\"unsupported\":true,\"reason\":\"polyface or polygon mesh: no polyline length or area\""))
+                  (progn
+                    ;; Skip spline-frame control points (vertex flag 16).
+                    (setq vpts '() vbulges '() sub-ent (entnext ent))
+                    (while sub-ent
+                      (setq sub-data (entget sub-ent))
+                      (if (and (= (cdr (assoc 0 sub-data)) "VERTEX")
+                               (= 0 (logand 16 (if (assoc 70 sub-data) (cdr (assoc 70 sub-data)) 0))))
+                        (setq vpts (cons (cdr (assoc 10 sub-data)) vpts)
+                              vbulges (cons (if (assoc 42 sub-data) (cdr (assoc 42 sub-data)) 0.0) vbulges))
+                      )
+                      (if (= (cdr (assoc 0 sub-data)) "SEQEND")
+                        (setq sub-ent nil)
+                        (setq sub-ent (entnext sub-ent))
+                      )
+                    )
+                    (setq vpts (reverse vpts) vbulges (reverse vbulges))
+                    (if (= 8 (logand flag 8))
+                      ;; 3D polyline: straight segments, no area.
+                      (progn
+                        (setq len (mcp-native-length ent))
+                        (if (null len) (setq len (mcp-polyline3d-length vpts is-closed)))
+                        (setq result (strcat result
+                          ",\"points\":" (mcp-points3-to-json vpts)
+                          ",\"closed\":" (if is-closed "true" "false")
+                          ",\"length\":" (rtos len 2 6)
+                          ",\"area\":null,\"area_note\":\"not applicable to a 3D polyline\"")))
+                      (setq result (strcat result (mcp-polyline-json ent vpts vbulges is-closed)))
+                    )
+                  )
+                )
+              ))
+           )
+           (setq result (strcat result "}"))
+           (cons T result)
+         )
+        )
       )
-      (setq result (strcat result "}"))
-      (cons T result)
     )
   )
 )
@@ -1864,11 +2166,19 @@
   (setq row-dist (mcp-json-get-number params "row_dist"))
   (setq col-dist (mcp-json-get-number params "col_dist"))
   (if (= entity-id "last") (setq ent (entlast)) (setq ent (handent entity-id)))
-  (if ent
-    (progn
-      (command "_.ARRAY" ent "" "_R" rows cols row-dist col-dist)
-      (cons T (strcat "{\"rows\":" (itoa rows) ",\"cols\":" (itoa cols) "}")))
-    (cons nil "Entity not found")
+  (cond
+    ((not ent) (cons nil "Entity not found"))
+    ((or (< rows 1) (< cols 1)) (cons nil "rows and cols must be at least 1"))
+    (T
+     ;; ARRAY is associative and grip-driven since 2012; -ARRAY keeps the
+     ;; classic prompts. Row distance is asked only when rows > 1, column
+     ;; distance only when cols > 1; a 1 x 1 array asks neither.
+     (if (or (> rows 1) (> cols 1))
+       (progn
+         (command "_.-ARRAY" ent "" "_R" rows cols)
+         (if (> rows 1) (command row-dist))
+         (if (> cols 1) (command col-dist))))
+     (cons T (strcat "{\"rows\":" (itoa rows) ",\"cols\":" (itoa cols) "}")))
   )
 )
 
@@ -1945,7 +2255,58 @@
 
 ;; --- Block operations (insert-with-attributes, get-attributes, update-attribute) ---
 
-(defun mcp-cmd-block-insert-with-attribs (params / name x y scale rotation attributes ent)
+(defun mcp-insert-block (name x y scale rotation / old-attreq before)
+  "Insert a block with no attribute or scale prompts. Returns the INSERT ename, or nil."
+  (setq old-attreq (getvar "ATTREQ") before (entlast))
+  (setvar "ATTREQ" 0)
+  ;; Preset scale and rotation before the point so no prompt follows it, for
+  ;; uniformly and freely scaled blocks alike.
+  (command "_.-INSERT" name "_S" scale "_R" rotation (list x y 0.0))
+  (setvar "ATTREQ" old-attreq)
+  (if (not (equal before (entlast))) (entlast))
+)
+
+(defun mcp-json-string-end (json pos / len)
+  "1-based position of the closing quote of the JSON string starting at POS."
+  (setq len (strlen json))
+  (while (and (<= pos len) (/= (substr json pos 1) "\""))
+    (setq pos (if (= (substr json pos 1) "\\") (+ pos 2) (1+ pos))))
+  pos
+)
+
+(defun mcp-json-get-flat-object (json key / pos len ch k v start pairs)
+  "Pairs (KEY . value) of the flat object under KEY; non-string values as literal text."
+  (if (setq pos (vl-string-search (strcat "\"" key "\"") json))
+    (progn
+      (setq pos (vl-string-search ":" json (+ pos (strlen key) 2)) len (strlen json))
+      (if pos (setq pos (+ pos 2)))
+      (while (and pos (<= pos len) (member (substr json pos 1) '(" " "\t" "\n" "\r")))
+        (setq pos (1+ pos)))
+      (if (and pos (= (substr json pos 1) "{"))
+        (progn
+          (setq pos (1+ pos))
+          (while (and (<= pos len) (/= (setq ch (substr json pos 1)) "}"))
+            (if (= ch "\"")
+              (progn
+                (setq k (mcp-json-parse-string-at json (1+ pos))
+                      pos (vl-string-search ":" json (mcp-json-string-end json (1+ pos)))
+                      pos (+ pos 2))
+                (while (member (substr json pos 1) '(" " "\t" "\n" "\r")) (setq pos (1+ pos)))
+                (if (= (substr json pos 1) "\"")
+                  (setq v (mcp-json-parse-string-at json (1+ pos))
+                        pos (1+ (mcp-json-string-end json (1+ pos))))
+                  (progn
+                    (setq start pos)
+                    (while (and (<= pos len) (not (member (substr json pos 1) '("," "}"))))
+                      (setq pos (1+ pos)))
+                    (setq v (vl-string-trim " \t\n\r" (substr json start (- pos start))))))
+                (setq pairs (cons (cons k v) pairs)))
+              (setq pos (1+ pos)))))))
+  )
+  (reverse pairs)
+)
+
+(defun mcp-cmd-block-insert-with-attribs (params / name x y scale rotation ent pair)
   (setq name (mcp-json-get-string params "name"))
   (setq x (mcp-json-get-number params "x"))
   (setq y (mcp-json-get-number params "y"))
@@ -1955,10 +2316,13 @@
   (if (not rotation) (setq rotation 0.0))
   (if (tblsearch "BLOCK" name)
     (progn
-      ;; Insert with ATTREQ=1 to fill attributes
-      (command "_.INSERT" name (list x y 0.0) scale scale rotation)
-      ;; Note: attribute values are applied separately via update-attribute
-      (cons T (strcat "{\"entity_type\":\"INSERT\",\"handle\":\"" (cdr (assoc 5 (entget (entlast)))) "\"}")))
+      (if (setq ent (mcp-insert-block name x y scale rotation))
+        (progn
+          ;; Fill attributes from {"TAG": "value", ...}; tags match case-insensitively
+          (foreach pair (mcp-json-get-flat-object params "attributes")
+            (set_attribute_value ent (car pair) (cdr pair)))
+          (cons T (strcat "{\"entity_type\":\"INSERT\",\"handle\":\"" (cdr (assoc 5 (entget ent))) "\"}")))
+        (cons nil (strcat "Block '" name "' was not inserted"))))
     (cons nil (strcat "Block '" name "' not found"))
   )
 )
@@ -2163,7 +2527,7 @@
   (cons T (strcat "{\"blocks\":[" block-list "]}"))
 )
 
-(defun mcp-cmd-block-insert (params / name x y scale rotation block-id)
+(defun mcp-cmd-block-insert (params / name x y scale rotation block-id ent)
   (setq name (mcp-json-get-string params "name"))
   (setq x (mcp-json-get-number params "x"))
   (setq y (mcp-json-get-number params "y"))
@@ -2174,11 +2538,13 @@
   (if (not rotation) (setq rotation 0.0))
   (if (tblsearch "BLOCK" name)
     (progn
-      (command "_.INSERT" name (list x y 0.0) scale scale rotation)
-      (if (and block-id (> (strlen block-id) 0))
-        (set_attribute_value (entlast) "ID" block-id)
-      )
-      (cons T (strcat "{\"entity_type\":\"INSERT\",\"handle\":\"" (cdr (assoc 5 (entget (entlast)))) "\"}"))
+      (if (setq ent (mcp-insert-block name x y scale rotation))
+        (progn
+          (if (and block-id (> (strlen block-id) 0))
+            (set_attribute_value ent "ID" block-id)
+          )
+          (cons T (strcat "{\"entity_type\":\"INSERT\",\"handle\":\"" (cdr (assoc 5 (entget ent))) "\"}")))
+        (cons nil (strcat "Block '" name "' was not inserted")))
     )
     (cons nil (strcat "Block '" name "' not found"))
   )
@@ -2188,24 +2554,32 @@
 ;; Main dispatcher — called by "(c:mcp-dispatch)" from Python
 ;; -----------------------------------------------------------------------
 
-;; Protocol 2 has a separate namespace. A legacy delayed trigger cannot consume
-;; these requests. Rename BEFORE read: only the winner of claim/cancel may run.
-(defun mcp-dispatch-v2 (request-id / prefix ready claimed result-file json-text
+;; Protocol 3 uses an exclusive mkdir fence before either side can move READY.
+;; Windows can report success for two competing renames of the same source.
+;; Keep the decision directory forever, even if the winning process crashes.
+(defun mcp-claim-request (prefix / ready claimed cancelled result-file decision)
+  (setq ready (strcat prefix ".ready.json") claimed (strcat prefix ".claimed.json")
+        cancelled (strcat prefix ".cancelled.json") result-file (strcat prefix ".result.json")
+        decision (strcat prefix ".decision"))
+  (and (findfile ready) (vl-mkdir decision)
+       (not (findfile claimed)) (not (findfile cancelled)) (not (findfile result-file))
+       (vl-file-rename ready claimed)))
+(defun mcp-dispatch-v3 (request-id / prefix ready claimed result-file json-text
                                   cmd-name result old-osmode old-cmdecho)
   (if (and (= (type request-id) 'STR) (= (strlen request-id) 12)
            (= "" (vl-string-trim "0123456789abcdef" request-id)))
     (progn
-      (setq prefix (strcat *mcp-ipc-dir* "pcad-v2-" request-id)
+      (setq prefix (strcat *mcp-ipc-dir* "pcad-v3-" request-id)
             ready (strcat prefix ".ready.json")
             claimed (strcat prefix ".claimed.json")
             result-file (strcat prefix ".result.json"))
-      (if (vl-file-rename ready claimed)
+      (if (mcp-claim-request prefix)
         (progn
           (setq json-text (mcp-read-file-lines claimed))
           (cond
             ((or (not json-text)
                  (not (and (numberp (mcp-json-get-number json-text "protocol"))
-                           (= (mcp-json-get-number json-text "protocol") 2)))
+                           (= (mcp-json-get-number json-text "protocol") 3)))
                  (not (equal (mcp-json-get-string json-text "request_id") request-id)))
              (setq result (cons nil "IPC_INVALID_ENVELOPE")))
             ((/= 0 (logand 1 (getvar "CMDACTIVE")))
@@ -2643,7 +3017,7 @@
 ;; Startup message
 ;; -----------------------------------------------------------------------
 
-(setq *mcp-ipc-protocol* 2)
+(setq *mcp-ipc-protocol* 3)
 (princ (strcat "\n=== MCP Dispatch v" *mcp-version* " loaded ==="))
 (princ "\nIPC directory: ")
 (princ *mcp-ipc-dir*)

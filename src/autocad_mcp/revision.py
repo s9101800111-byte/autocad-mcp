@@ -6,11 +6,14 @@ No drawing-specific code. All mutation targets require a full expected document 
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import asyncio
 import hashlib
 import json
 import math
 import re
+import zlib
 from pathlib import Path
 
 from autocad_mcp.backends.base import CommandResult
@@ -287,6 +290,8 @@ def compile_call(operation, data, *, lisp_path=None):
         if len({p[0].upper() for p in pairs}) != len(pairs) or len({p[1].upper() for p in pairs}) != len(pairs):
             raise RevisionError("DUPLICATE_LAYER_NAME")
         args, fn = [drawing, pairs, data["journal"]], "pcad:rename-layers"
+    elif operation == "preflight":
+        args, fn = [drawing], "pcad:resource-preflight"
     elif operation == "frames":
         args, fn = [drawing], "pcad:frames"
     elif operation == "read":
@@ -325,6 +330,128 @@ def unpack(result):
     return CommandResult(ok=True, payload=payload, receipt=result.receipt)
 
 
+PLOT_RENDER_RULE = (
+    "A plot is reported ok only when its PDF draws. The page content streams and form XObjects are decoded "
+    "(Flate, ASCII85, ASCIIHex) and read as tokens: string literals, hex strings, comments and inline image "
+    "data are skipped, and fonts, images and metadata are not scanned. Paint operators (S s f F f* B B* b b*, "
+    "never the clip-ending n), text-showing operators (Tj TJ ' \"), Do, sh and BI are counted. A layout whose "
+    "extents passed (extents_check pass) needs a quarter of its plottable entities; any other plot needs one. "
+    "Fewer refuses PLOT_OUTPUT_BLANK with the counts, and the PDF is renamed *.blank.pdf so no blank file stays "
+    "at the deliverable path. A PDF that cannot be read refuses PLOT_OUTPUT_UNREADABLE. rendering_verified is "
+    "true only on a pass."
+)
+PLOT_RENDER_FRACTION = 0.25
+DRAW_OPERATORS = frozenset({b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*",
+                            b"Tj", b"TJ", b"'", b'"', b"Do", b"sh", b"BI"})
+_OBJ_STREAM = re.compile(rb"\bobj\b(.*?)\bstream\r?\n(.*?)\bendstream", re.S)
+_NOT_CONTENT = re.compile(
+    rb"/Subtype\s*/(?:Image|Type1C|CIDFontType0C|OpenType|XML)\b|/Type\s*/(?:Metadata|XRef|ObjStm|EmbeddedFile)\b"
+    rb"|/Length[123]\b")
+_FILTER = re.compile(rb"/Filter\s*(\[[^\]]*\]|/[^\s/\[\]<>()]+)")
+_LEX = re.compile(rb"%[^\r\n]*|<<|>>|<[0-9A-Fa-f\s]*>|[\[\]{}]|/[^\s()<>\[\]{}/%]*|[^\s()<>\[\]{}/%]+|\s+")
+_INLINE_END = re.compile(rb"\sEI(?=\s|$)")
+
+
+def _decode(body: bytes, filters):
+    for name in filters:
+        if name in (b"FlateDecode", b"Fl"):  # decompressobj keeps the end-of-line before endstream unused
+            body = zlib.decompressobj().decompress(body)
+        elif name in (b"ASCII85Decode", b"A85"):
+            body = base64.a85decode(body.strip().removeprefix(b"<~").split(b"~>")[0])
+        elif name in (b"ASCIIHexDecode", b"AHx"):
+            body = bytes.fromhex(re.sub(rb"\s", b"", body.split(b">")[0]).decode("ascii"))
+        else:
+            raise ValueError(name)
+    return body
+
+
+def _skip_string(body: bytes, pos: int) -> int:
+    depth, end = 0, len(body)
+    while pos < end:
+        c = body[pos]
+        if c == 0x5C:  # backslash escapes the next byte
+            pos += 2
+            continue
+        if c == 0x28:
+            depth += 1
+        elif c == 0x29:
+            depth -= 1
+            if depth == 0:
+                return pos + 1
+        pos += 1
+    return end
+
+
+def _content_operators(body: bytes) -> int:
+    # Mark operator initials and opaque token openers so one byte search can
+    # skip coordinates and path construction commands at their original offsets.
+    initials = b"(%/<BSFbsfTD'\""
+    markers = body.translate(bytes.maketrans(initials, b"(" * len(initials)))
+    boundaries = b" \t\r\n\v\f()<>[]{}/%"
+    count = pos = 0
+    while (start := markers.find(b"(", pos)) != -1:
+        if body[start] == 0x28:
+            pos = _skip_string(body, start)
+            continue
+        token = _LEX.match(body, start)
+        pos = token.end() if token else start + 1
+        if pos - start <= 2 and (start == 0 or body[start - 1] in boundaries):
+            operator = body[start:pos]
+            count += operator in DRAW_OPERATORS
+            if operator == b"BI":
+                data = body.find(b"ID", pos)
+                terminator = _INLINE_END.search(body, data + 3) if data != -1 else None
+                pos = terminator.end() if terminator else len(body)
+    return count
+
+
+def pdf_draw_operators(data: bytes) -> int:
+    """Count paint, text-showing and XObject operators in a PDF's content streams (PLOT_RENDER_RULE)."""
+    count = 0
+    for match in _OBJ_STREAM.finditer(data):
+        head, body = match.group(1), match.group(2)
+        if _NOT_CONTENT.search(head):
+            continue
+        spec = _FILTER.search(head)
+        filters = re.findall(rb"/([^\s/\[\]<>()]+)", spec.group(1)) if spec else []
+        try:
+            body = _decode(body, filters)
+        except (ValueError, zlib.error, binascii.Error):
+            continue
+        count += _content_operators(body)
+    return count
+
+
+def plot_render_check(result):
+    """Apply PLOT_RENDER_RULE to a successful plot result."""
+    payload = dict(result.payload)
+    need = 1
+    if payload.get("extents_check") == "pass":
+        need = max(1, math.ceil(PLOT_RENDER_FRACTION * int(payload.get("plottable_entities") or 0)))
+    try:
+        path = Path(payload["path"])
+        found = pdf_draw_operators(path.read_bytes())
+    except (OSError, KeyError, TypeError) as exc:
+        payload["rendering_verified"] = False
+        return CommandResult(ok=False, error=f"PLOT_OUTPUT_UNREADABLE: {exc}", payload=payload, receipt=result.receipt)
+    payload.update(draw_operators=found, draw_operators_required=need, rendering_verified=found >= need)
+    if found < need:
+        blank = path.with_suffix(".blank.pdf")
+        try:
+            path.replace(blank)
+            payload["blank_path"] = str(blank)
+        except OSError as exc:
+            payload["blank_path_error"] = str(exc)
+        return CommandResult(
+            ok=False,
+            error=f"PLOT_OUTPUT_BLANK: {found} drawing operators for {need} required "
+            f"({payload.get('plottable_entities')} plottable entities, extents {payload.get('extents_check')}); "
+            f"check the layout's paper units, media and scale (PDF kept as {payload.get('blank_path', path)})",
+            payload=payload, receipt=result.receipt,
+        )
+    return CommandResult(ok=True, payload=payload, receipt=result.receipt)
+
+
 async def execute(backend, operation, data):
     if backend.name != "file_ipc":
         return CommandResult(ok=False, error="NATIVE_BACKEND_REQUIRED")
@@ -335,13 +462,16 @@ async def execute(backend, operation, data):
     if operation == 'save' and getattr(backend, '_transport', None) == 'worker':
         return await backend.worker_transition('save', data.get('path'),
             file_format=data.get('format'), expected_drawing=data['drawing'])
-    return unpack(await backend.execute_lisp(compile_call(operation, data)))
+    result = unpack(await backend.execute_lisp(compile_call(operation, data)))
+    if operation == "plot" and result.ok and isinstance(result.payload, dict):
+        return plot_render_check(result)
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "operation", choices=["compile", "batch", "read", "export_page", "plot", "save", "checkpoint", "frames"]
+        "operation", choices=["compile", "batch", "read", "export_page", "plot", "save", "checkpoint", "frames", "preflight"]
     )
     parser.add_argument("request", type=Path)
     parser.add_argument("--output", type=Path)
